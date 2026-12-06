@@ -1,0 +1,670 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<title>I Linked My Shodan API Key to My OSINT App to Pull MQTT Brokers | purplepyram1d</title>
+<meta name="description" content="How MQTT works, why unencrypted port 1883 brokers leak live telemetry and retained configurations, and what passive Shodan banners expose across Poland, Lithuania, Latvia, and Estonia.">
+<meta name="author" content="Johnny Meintel">
+<link rel="icon" href="../../assets/images/logo-pyramid.png">
+<link rel="stylesheet" href="../../assets/css/site.css?v=20261125c">
+<style>
+  article pre { white-space: pre-wrap; overflow-wrap: break-word; }
+  article table td:first-child { white-space: normal; font-family: var(--sans); font-weight: 600; }
+  article a { border-bottom: 1px solid var(--rule); }
+  article a:hover { border-bottom-color: var(--ink); }
+</style>
+
+<link rel="canonical" href="https://purplepyram1d.github.io/blog/posts/shodan-api-mqtt-brokers.html">
+
+<meta property="og:title" content="I Linked My Shodan API Key to My OSINT App to Pull MQTT Brokers">
+<meta property="og:description" content="How MQTT works, why unencrypted port 1883 brokers leak live telemetry and retained configurations, and what passive Shodan banners expose across Poland, Lithuania, Latvia, and Estonia.">
+<meta property="og:type" content="article">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="wrap">
+
+  <header class="masthead compact">
+    <div class="mast-row">
+      <div>
+        <a href="../../index.html"><h1 class="title sm">purplepyram<span class="dim">1</span>d</h1></a>
+      </div>
+      <nav class="mast-nav" aria-label="Primary">
+        <a href="../../index.html">Contents</a>
+        <a href="../index.html">Writing</a>
+        <a href="../../rooted.html">Log</a>
+        <a href="../../labwatch/index.html">LabWatch</a>
+        <a href="https://github.com/purplepyram1d">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" style="margin-top:2.5rem;">
+  <div class="grid">
+
+    <div class="rail">
+      <span>2026-12-06</span>
+      <span class="em">MQTT / OSINT</span>
+      <span>osint</span>
+      <span>~14 min</span>
+    </div>
+
+    <article>
+      <h1>I Linked My Shodan API Key to My OSINT App to Pull MQTT Brokers</h1>
+      <div class="art-meta">Johnny Meintel &middot; 2026-12-06 &middot; OSINT &amp; IoT signals</div>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-01-mqtt-org-diagram.png" alt="Diagram of the MQTT publish and subscribe architecture from mqtt.org showing publishers, a central broker, and subscribers.">
+        <figcaption><span class="lab">Fig 1.</span> MQTT publish/subscribe overview. Source: <a href="https://mqtt.org/" target="_blank" rel="noopener">mqtt.org</a>.</figcaption>
+      </figure>
+
+      <p class="lede"><strong>MQTT</strong>, in the OASIS v5.0 standard's own words, is "a Client Server publish/subscribe messaging transport protocol." It runs on top of a <strong>Network Connection</strong>, which the same standard defines as a construct of the underlying transport protocol (normally TCP):</p>
+
+      <ul>
+        <li>It connects the Client to the Server.</li>
+        <li>It provides the means to send an ordered, lossless stream of bytes in both directions.</li>
+        <li>Source: <a href="https://docs.oasis-open.org/mqtt/mqtt/v5.0/mqtt-v5.0.html" target="_blank" rel="noopener">OASIS MQTT Version 5.0 Specification</a>.</li>
+      </ul>
+
+      <h2><span class="n">1</span>How MQTT works</h2>
+
+      <p><strong>MQTT</strong> is a lightweight way for small devices to send short messages to a central server, called a broker, which passes each message on to anyone who has asked for that kind of message. <strong>MQTT</strong> was designed for a world where devices sat on private industrial networks. It now runs on the open internet, but it kept the habits of a private network.</p>
+
+      <p>That gap is the whole story of why it leaks, and why it's one of the things an adversary checks first: finding an open broker costs almost nothing, leaves no trace on the target, and can hand over locations, schedules, and passwords without breaking into anything.</p>
+
+      <p>The three components:</p>
+
+      <ul>
+        <li><strong>Publisher</strong> &mdash; A device that has something to say. It could be a vehicle tracker, a temperature sensor, a door controller, or even a phone app.</li>
+        <li><strong>Broker</strong> &mdash; The server in the middle. It receives the message and decides who gets a copy.</li>
+        <li><strong>Subscriber</strong> &mdash; Anything that has asked to receive messages. It could be a phone app, a database, or a user.</li>
+      </ul>
+
+      <p>The publisher and the subscriber don't communicate directly. In other words, the publisher doesn't even know who's listening; it only knows the broker. This is called <strong>"publish and subscribe"</strong>. It was built this way in order to work with sensors with small batteries. That sensor doesn't need to know about every system that wants its readings &mdash; it just needs to send its messages to the broker, and the broker does the work of relaying that message to whoever asks for it.</p>
+
+      <p>For an adversary, this can be a huge advantage. If the broker lets anyone subscribe, an outsider can receive the same information that a company receives on their own dashboard.</p>
+
+      <p>Messages are published to <strong>topics</strong>, which look like folder paths, levels separated by forward slashes:</p>
+
+      <p><code>home/livingroom/temperature</code> is a typical home sensor.</p>
+
+      <p>Companies make up their own naming schemes, and those schemes usually describe the building, the room, the device, and the reading, in that order. Even without reading a single message, the list of topic names on a broker describes the site: how many gates it has, how many vehicles, what equipment, and often the company's own name for each part of the site.</p>
+
+      <p>A subscriber doesn't even have to know every topic. It can use two wildcard characters:</p>
+
+      <ul>
+        <li><strong>The plus sign <code>+</code> matches exactly one level.</strong> Subscribing to <code>hub-kl/fleet/+/gps</code> receives the position of every van, whatever its number.</li>
+        <li><strong>The hash sign <code>#</code> matches everything below a level,</strong> and it must be the last character. Subscribing to <code>hub-kl/#</code> receives every message from the hub.</li>
+        <li><strong>Subscribing to <code>#</code> on its own receives every message on the whole broker.</strong></li>
+        <li>Topics that start with a dollar sign, such as <code>$SYS/</code>, are kept for the broker's own information, and the MQTT standard says a filter that starts with a wildcard must not match them. That's why <code>#</code> on its own doesn't return the broker's statistics. You have to ask for <code>$SYS/#</code> separately.</li>
+      </ul>
+
+      <p>One subscription to <code>#</code> turns an open broker into a live feed of everything every device says.</p>
+
+      <p>Messages carry a QoS (Quality of Service) level, one of three delivery guarantees:</p>
+
+      <ul>
+        <li><strong>Level 0, "at most once":</strong> The message is sent once and never confirmed. Most sensors use this, because a new reading will come along in a few seconds anyway.</li>
+        <li><strong>Level 1, "at least once":</strong> The receiver confirms, and the sender repeats until it gets the confirmation. A message can arrive twice.</li>
+        <li><strong>Level 2, "exactly once":</strong> A four-step exchange to make sure each message arrives once and only once.</li>
+      </ul>
+
+      <p>Normally, a broker passes a message along and then just forgets it. A publisher has the option of setting the <strong>retain</strong> flag. The broker will then keep the last message on that topic, and give it to every new subscriber as soon as they subscribe. Devices use this for <strong>"current state"</strong> topics, such as "the gate is closed" or "this is my configuration", so a dashboard that starts up later still knows the state. An outsider who subscribes to <code>#</code> immediately receives every retained message on the broker, all at once, without waiting.</p>
+
+      <p>When a device connects, it can actually leave a <strong>will</strong> with the broker, which is a message the broker publishes on the device's behalf if the device drops off without saying goodbye. The mqtt.org questions page calls it the <strong>"Last Will and Testament"</strong>. Devices use it to announce "I'm offline", so a dashboard can raise an alarm.</p>
+
+      <p>In addition to that <strong>"Last Will and Testament"</strong>, when a device connects it tells the broker how many seconds may pass without the broker hearing from it. If it has nothing else to say, it sends a tiny <em>"are you there?"</em> packet (a ping) and the broker answers; this is the <strong>keep alive</strong>. If the broker hears nothing for one and a half times the keep-alive period, it treats the device as gone. A heartbeat on a regular schedule shows a device is alive and roughly how it's powered and connected.</p>
+
+      <p><strong>MQTT</strong> uses port <strong>1883</strong> for unencrypted traffic, and <strong>8883</strong> for <strong>"secure MQTT"</strong>. Encryption hides the content, but it doesn't prevent someone from connecting. <strong>Encryption</strong> and <strong>access control</strong> are two separate locks.</p>
+
+      <p>The <em>mqtt.org</em> questions page says you can pass a username and password when connecting, and that further security is "not something built-in to the protocol, in order to keep it simple and lightweight". Section 5 on security is marked "non-normative", which means it's advice, not a rule. The standard leaves security to whoever runs the broker. <strong>Mosquitto</strong>, the most common free broker, now guards against this. Its current manual says anonymous access defaults to off once a listener is set up. With no settings at all, the broker accepts anonymous connections, but only from the same machine. The manual says the same-machine-only behavior applies "from version 2.0 onwards". Older installations that were never updated, and other brokers, can still accept anyone from anywhere.</p>
+
+      <h2><span class="n">2</span>Lab: publish, subscribe, retained state, and plaintext logins</h2>
+
+      <p><strong>Let's have some fun with MQTT...</strong></p>
+
+      <p>Update, install tools, and stop the system's own copy of the broker, in case installing it started one. Otherwise it would hold port 1883 and your lab broker can't start.</p>
+
+      <pre>sudo apt update
+sudo apt install mosquitto mosquitto-clients tshark nmap
+sudo systemctl stop mosquitto
+mkdir -p ~/mqtt-lab</pre>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-02-install-tools.png" alt="Installing mosquitto, mosquitto-clients, tshark, and nmap on Kali Linux.">
+        <figcaption><span class="lab">Fig 2.</span> Installing Mosquitto, client utilities, tshark, and Nmap on the lab host.</figcaption>
+      </figure>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-03-install-tools-2.png" alt="Stopping the default mosquitto service and creating the mqtt-lab working directory.">
+        <figcaption><span class="lab">Fig 3.</span> Stopping the default Mosquitto service so our foreground lab broker can bind port 1883.</figcaption>
+      </figure>
+
+      <h3>Publish and subscribe with the <code>#</code> wildcard</h3>
+
+      <p><strong>Purpose:</strong> See publish and subscribe with your own eyes: the publisher never knows who's listening, and the hash wildcard gets everything.</p>
+
+      <ol>
+        <li><strong>Terminal 1, the broker.</strong> Start Mosquitto with no configuration file, so it only listens on this machine and accepts anyone. The <code>-v</code> option (verbose) prints every connection and message, so you can watch the broker work: <code>mosquitto -v</code>. This is the broker window; it stays open.</li>
+        <li><strong>Terminal 2, the outsider.</strong> Subscribe to everything, the way an adversary would. The <code>-v</code> option prints each message as "topic payload": <code>mosquitto_sub -h 127.0.0.1 -t '#' -v</code>.</li>
+        <li><strong>Terminal 3, the device.</strong> Publish one position, as van seven would at a fictional Klaipėda hub: <code>mosquitto_pub -h 127.0.0.1 -t 'hub/klaipeda/van7/position' -m '55.7150,21.1300'</code>.</li>
+        <li>Look at terminal 2. The line <code>hub/klaipeda/van7/position 55.7150,21.1300</code> appears. Look at terminal 1 too: the broker logs the publisher connecting, sending, and leaving.</li>
+        <li>Publish two more from terminal 3, with different topics. Both appear in terminal 2, because <code>#</code> matches every topic:
+          <ul>
+            <li><code>mosquitto_pub -h 127.0.0.1 -t 'hub/klaipeda/gate3/state' -m 'open'</code></li>
+            <li><code>mosquitto_pub -h 127.0.0.1 -t 'hub/klaipeda/cold-room/temperature' -m '4.2'</code></li>
+          </ul>
+        </li>
+      </ol>
+
+      <p><strong>What this proves:</strong> the van never knew terminal 2 existed. The broker copied the message to every subscriber whose filter matched. That's the publish-and-subscribe model in action, and it's why one <code>#</code> subscription is an adversary's whole picture.</p>
+
+      <pre># Device:
+mosquitto_pub -h 127.0.0.1 -t 'hub/klaipeda/gate3/state' -m 'open'
+
+# Listener, potential adversary:
+hub/klaipeda/gate3/state open</pre>
+
+      <h3>Retained messages and the <code>$SYS/#</code> namespace</h3>
+
+      <p><strong>Purpose:</strong> Let's see why a newcomer gets a device's configuration the moment they connect, and also see the <code>$SYS</code> exception to the hash wildcard.</p>
+
+      <ol>
+        <li><strong>Terminal 3.</strong> Publish a fake router configuration as a retained message. The <code>-r</code> option tells the broker to keep it. The password is a lab value only: <code>mosquitto_pub -h 127.0.0.1 -r -t 'hub/klaipeda/router/config' -m 'admin password: labpass-router'</code>.</li>
+        <li><strong>Terminal 2.</strong> Press <strong>Ctrl+C</strong> to stop the subscriber, then start it again: <code>mosquitto_sub -h 127.0.0.1 -t '#' -v</code>.</li>
+        <li>The router configuration appears immediately, even though nobody published anything after you reconnected. The van position from earlier does not appear, because it wasn't retained.</li>
+        <li><strong>Terminal 2.</strong> Press <strong>Ctrl+C</strong>, then subscribe to the broker's own status topics. The single quotes stop the shell from treating <code>$SYS</code> as a variable: <code>mosquitto_sub -h 127.0.0.1 -t '$SYS/#' -v</code>.</li>
+        <li>Status lines such as the broker version and client counts appear. None of them appeared under <code>#</code>, because <code>$SYS</code> topics never match the hash wildcard.</li>
+      </ol>
+
+      <p><strong>What this proves:</strong> an adversary doesn't have to wait for a device to talk. Retained state is handed over on connection, and devices often retain their configuration &mdash; including, as here, a router's admin password.</p>
+
+      <pre># From the listener/potential adversary view, disconnecting and reconnecting to view recent + any and all changes:
+
+┌──(root㉿kali)-[~]
+└─# mosquitto_sub -h 127.0.0.1 -t '#' -v
+hub/klaipeda/router/config admin password: labpass-router
+^C
+┌──(root㉿kali)-[~]
+└─# mosquitto_sub -h 127.0.0.1 -t '$SYS/#' -v
+$SYS/broker/version mosquitto version 2.1.2
+$SYS/broker/uptime 1670 seconds
+$SYS/broker/clients/total 1
+$SYS/broker/clients/disconnected 0
+$SYS/broker/clients/inactive 0
+$SYS/broker/clients/connected 1
+$SYS/broker/clients/active 1
+$SYS/broker/clients/expired 0
+$SYS/broker/messages/stored 56
+$SYS/broker/messages/received 44
+$SYS/broker/messages/sent 40
+$SYS/broker/store/messages/count 56
+$SYS/broker/store/messages/bytes 227
+$SYS/broker/subscriptions/count 1
+$SYS/broker/shared_subscriptions/count 0
+$SYS/broker/retained messages/count 56
+$SYS/broker/heap/current 853104
+$SYS/broker/heap/maximum 858344
+$SYS/broker/bytes/received 342
+$SYS/broker/bytes/sent 326
+$SYS/broker/publish/bytes/received 52
+$SYS/broker/publish/bytes/sent 82
+$SYS/broker/publish/messages/dropped 0
+$SYS/broker/publish/messages/received 4
+$SYS/broker/publish/messages/sent 5
+$SYS/broker/packet/out/count 0
+$SYS/broker/packet/out/bytes 0
+$SYS/broker/connections/socket/count 6
+$SYS/broker/load/messages/received/1min 2.15
+$SYS/broker/load/messages/received/5min 1.87
+$SYS/broker/load/messages/received/15min 1.33
+$SYS/broker/load/messages/sent/1min 2.04
+$SYS/broker/load/messages/sent/5min 1.74
+$SYS/broker/load/messages/sent/15min 1.24
+$SYS/broker/load/publish/dropped/1min 0.00
+$SYS/broker/load/publish/dropped/5min 0.00
+$SYS/broker/load/publish/dropped/15min 0.00
+$SYS/broker/load/publish/received/1min 0.11
+$SYS/broker/load/publish/received/5min 0.20
+$SYS/broker/load/publish/received/15min 0.11
+$SYS/broker/load/publish/sent/1min 0.23
+$SYS/broker/load/publish/sent/5min 0.30
+$SYS/broker/load/publish/sent/15min 0.17
+$SYS/broker/load/bytes/received/1min 13.93
+$SYS/broker/load/bytes/received/5min 15.20
+$SYS/broker/load/bytes/received/15min 9.58
+$SYS/broker/load/bytes/sent/1min 18.27
+$SYS/broker/load/bytes/sent/5min 19.55
+$SYS/broker/load/bytes/sent/15min 10.95
+$SYS/broker/load/sockets/1min 0.23
+$SYS/broker/load/sockets/5min 0.30
+$SYS/broker/load/sockets/15min 0.18
+$SYS/broker/load/connections/1min 0.23
+$SYS/broker/load/connections/5min 0.30
+$SYS/broker/load/connections/15min 0.18
+$SYS/broker/uptime 1680 seconds
+$SYS/broker/load/messages/received/1min 4.58
+$SYS/broker/load/messages/received/5min 2.40
+$SYS/broker/load/messages/received/15min 1.51
+$SYS/broker/load/messages/sent/1min 57.92
+$SYS/broker/load/messages/sent/5min 13.88
+$SYS/broker/load/messages/sent/15min 5.40
+$SYS/broker/load/publish/received/1min 0.09
+$SYS/broker/load/publish/sent/1min 58.22
+$SYS/broker/load/publish/sent/5min 12.84
+$SYS/broker/load/publish/sent/15min 4.46
+$SYS/broker/load/bytes/received/1min 38.50
+$SYS/broker/load/bytes/received/5min 20.40
+$SYS/broker/load/bytes/received/15min 11.39
+$SYS/broker/load/bytes/sent/1min 2598.26
+$SYS/broker/load/bytes/sent/5min 578.93
+$SYS/broker/load/bytes/sent/15min 202.36
+$SYS/broker/load/sockets/1min 1.12
+$SYS/broker/load/sockets/5min 0.45
+$SYS/broker/load/sockets/15min 0.22
+$SYS/broker/load/connections/1min 1.12
+$SYS/broker/load/connections/5min 0.45
+$SYS/broker/load/connections/15min 0.22
+$SYS/broker/heap/maximum 860712
+$SYS/broker/messages/received 47
+$SYS/broker/messages/sent 122
+$SYS/broker/bytes/received 371
+$SYS/broker/bytes/sent 3628
+$SYS/broker/publish/bytes/sent 411
+$SYS/broker/connections/socket/count 7
+$SYS/broker/publish/messages/sent 90</pre>
+
+      <h3>Capturing plaintext credentials on port 1883</h3>
+
+      <p><strong>Purpose:</strong> Now let's prove that without encryption, an MQTT login travels in plain text. This is why port 8883 with encryption matters, and why a password alone isn't enough.</p>
+
+      <ol>
+        <li><strong>Terminal 4.</strong> List the interfaces the capture tool can use, and find the loopback interface. On Linux it is normally called <code>lo</code>: <code>sudo tshark -D</code>.</li>
+        <li><strong>Terminal 4.</strong> Start capturing MQTT on the loopback interface, and print only the fields that matter. Use the interface name from step 1 if it isn't <code>lo</code>:
+          <pre>sudo tshark -l -i lo -f "tcp port 1883" -Y mqtt -T fields -e mqtt.msgtype -e mqtt.username -e mqtt.passwd -e mqtt.topic -e mqtt.msg</pre>
+          <code>-i</code> picks the interface, <code>-f</code> captures only port 1883, <code>-Y mqtt</code> shows only MQTT packets, <code>-T fields</code> with each <code>-e</code> prints just those fields, and <code>-l</code> prints each packet as soon as it arrives.
+        </li>
+        <li><strong>Terminal 3.</strong> Publish with a username and password. They're lab values, made up for this test: <code>mosquitto_pub -h 127.0.0.1 -u van7 -P labpass7 -t 'hub/klaipeda/van7/position' -m '55.7150,21.1300'</code>.</li>
+        <li>Look at terminal 4. The username and password are revealed in plain text.</li>
+        <li>Leave terminal 4 capturing. The next part uses it again.</li>
+      </ol>
+
+      <p><strong>What this proves:</strong> anyone who can see the network path can read the login. Turning on a password without turning on encryption just hands the password to whoever is listening.</p>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-04-password-in-plaintext.png" alt="tshark capture showing the MQTT username van7 and password labpass7 in plain text over TCP port 1883.">
+        <figcaption><span class="lab">Fig 4.</span> tshark capturing the MQTT CONNECT credentials in plain text on port 1883.</figcaption>
+      </figure>
+
+      <h2><span class="n">3</span>Scanning and locking down the local broker</h2>
+
+      <p><strong>Purpose:</strong> Now let's see what an adversary's scan collects from an open broker, and then lock the broker to see what changes, and what doesn't.</p>
+
+      <ol>
+        <li><strong>Terminal 3.</strong> Run the Nmap script against the broker: <code>nmap -p 1883 --script mqtt-subscribe 127.0.0.1</code>.</li>
+        <li>Under "Topics and their most recent payloads" we see the broker's <code>$SYS</code> status topics and the retained <code>hub/klaipeda/router/config</code> with its password.</li>
+      </ol>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-05-nmap-open-broker.png" alt="Nmap mqtt-subscribe output listing $SYS broker topics and the retained router config password from the open broker.">
+        <figcaption><span class="lab">Fig 5.</span> Nmap's <code>mqtt-subscribe</code> script pulling retained topics and the lab router password from the open broker.</figcaption>
+      </figure>
+
+      <p><strong>Now lock it.</strong></p>
+
+      <ol start="3">
+        <li><strong>Terminal 1.</strong> Press <strong>Ctrl+C</strong> to stop the open broker.</li>
+        <li><strong>Terminal 3.</strong> Create a password file with one user, <code>van7</code>: <code>mosquitto_passwd -c ~/mqtt-lab/passwords van7</code>.</li>
+        <li><strong>Terminal 3.</strong> Turn off anonymous access and name the password file, and keep the broker running as root so it can read that file (that last part tripped me up at first):
+          <pre>printf 'allow_anonymous false\npassword_file %s\nuser root\n' "$HOME/mqtt-lab/passwords" &gt; ~/mqtt-lab/locked.conf</pre>
+        </li>
+        <li><strong>Terminal 1.</strong> Start the locked broker. The <code>-p 1883</code> option keeps it on this machine only: <code>mosquitto -c ~/mqtt-lab/locked.conf -p 1883 -v</code>.</li>
+        <li><strong>Terminal 3.</strong> Run the same scan again: <code>nmap -p 1883 --script mqtt-subscribe 127.0.0.1</code>.</li>
+      </ol>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-06-nmap-locked-broker.png" alt="Nmap mqtt-subscribe scan against the locked broker returning no topics after anonymous access is disabled.">
+        <figcaption><span class="lab">Fig 6.</span> With anonymous access disabled, Nmap no longer pulls any topics from the broker.</figcaption>
+      </figure>
+
+      <ol start="8">
+        <li><strong>Terminal 2.</strong> Try to subscribe without a password. Terminal 1 logs the connection being refused: <code>mosquitto_sub -h 127.0.0.1 -t '#' -v</code>.</li>
+      </ol>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-07-subscribe-refused.png" alt="Anonymous mosquitto_sub attempt refused as not authorized by the locked Mosquitto broker.">
+        <figcaption><span class="lab">Fig 7.</span> Anonymous subscriber refused once <code>allow_anonymous false</code> is set.</figcaption>
+      </figure>
+
+      <ol start="9">
+        <li><strong>Terminal 2.</strong> Subscribe again with the password. This one works: <code>mosquitto_sub -h 127.0.0.1 -u van7 -P labpass7 -t '#' -v</code>.</li>
+        <li>Look at <strong>Terminal 4</strong>.</li>
+      </ol>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-08-password-still-captured.png" alt="tshark capture still showing the username van7 and password labpass7 in plain text against the password-protected port 1883 broker.">
+        <figcaption><span class="lab">Fig 8.</span> Locking anonymous access stopped Nmap, but the password still crossed port 1883 in plain text.</figcaption>
+      </figure>
+
+      <p><strong>What this proves:</strong> locking the broker stopped the scan, and the Nmap scan is the same kind of check Shodan runs before it records a broker as open. But the password still crossed the wire in plain text. A defender needs both: access control, so strangers can't connect, and encryption, so nobody can read the login.</p>
+
+      <h2><span class="n">4</span>Linking Shodan to Capstone Viewer</h2>
+
+      <p>Let's use <strong>Shodan</strong> &mdash; a search engine for Internet of Things (IoT) devices. Inputting four countries along with the <code>shodan count</code> command shows how many MQTT brokers Shodan can see in each one.</p>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-09-shodan-count-four-countries.png" alt="Shodan CLI count results for MQTT brokers across Poland, Lithuania, Latvia, and Estonia.">
+        <figcaption><span class="lab">Fig 9.</span> Free <code>shodan count</code> queries across Poland (1,318), Lithuania (185), Latvia (74), and Estonia (101).</figcaption>
+      </figure>
+
+      <p>One thing to be clear about: that count is <strong>every MQTT broker Shodan can reach</strong> in each country, not only the wide-open ones. A broker shows up whether it let Shodan in or refused it, because the handshake returns a connection code either way. The ones that are genuinely <strong>open</strong> &mdash; they accept anyone with no password (connection code <code>0</code>) &mdash; are a smaller subset, and that's the <strong>Open to anyone</strong> number the app breaks out next. So Poland's ~1,300 means "MQTT brokers sitting on the internet in Poland," and the open, risky ones are fewer.</p>
+
+      <p>I've got my own OSINT app; after connecting my Shodan API key I see the same values:</p>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-10-capstone-same-counts.png" alt="Capstone Viewer displaying the Baltic map with Shodan MQTT broker counts matching the CLI totals.">
+        <figcaption><span class="lab">Fig 10.</span> Capstone Viewer matching the Shodan CLI counts and plotting the pulled brokers across the region.</figcaption>
+      </figure>
+
+      <p>A note on <strong>access control</strong> vs. <strong>encryption</strong>:</p>
+      <ul>
+        <li>137 "Open to anyone" means anyone can connect without credentials AND read plaintext traffic.</li>
+        <li>The other 236 (access control on, encryption off) refused Shodan's anonymous connection with a non-zero code (such as <code>4</code> for Bad Username/Password) but they are still running over cleartext TCP port 1883. Shodan can't subscribe, but every device login still crosses the network in plain text.</li>
+      </ul>
+
+      <p>The adversary view (what it exposes):</p>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-11-adversary-view.png" alt="Capstone Viewer adversary view grouping exposed MQTT brokers by leaked topic categories, with unique hardware identifiers masked.">
+        <figcaption><span class="lab">Fig 11.</span> Adversary view before tuning keyword boundaries (unique hardware IDs masked).</figcaption>
+      </figure>
+
+      <p>The analyst view (raw data):</p>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-12-analyst-view.png" alt="Capstone Viewer analyst view showing broker counts per country and per-host topic classifications with IP addresses redacted.">
+        <figcaption><span class="lab">Fig 12.</span> Analyst view breaking down broker totals and per-host topic tags (target IP addresses redacted).</figcaption>
+      </figure>
+
+      <p>The commander view (bottom line):</p>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-13-commander-view.png" alt="Capstone Viewer commander view summarizing open brokers, high-sensitivity counts, and prioritized remediation steps.">
+        <figcaption><span class="lab">Fig 13.</span> Commander view summarizing exposure counts and prioritized remediation steps.</figcaption>
+      </figure>
+
+      <h2><span class="n">5</span>Tuning out false positives</h2>
+
+      <p>The exposure view was built on keyword matches I got from Claude Code, and it produced a few false positives. Let's break it down:</p>
+
+      <ul>
+        <li><strong>How it decides:</strong> Capstone reads the topic names Shodan recorded for each broker and checks every name against a list of keyword rules, one rule per category (passwords, files, locations, doors and alarms, industrial equipment, network configuration, and so on). A broker is counted under a category if any one of its topics matches that category's rule. The grey topic names under each line are the ones that matched.</li>
+        <li><strong>The catch:</strong> some rules match a few letters <em>anywhere</em> in the name, not a whole word. Most of these brokers are wireless M-Bus smart-meter readers (note the <code>wmbus-reader</code> and <code>mb/...</code> topics), whose device identifiers are long random strings. Those random strings can contain a keyword's letters by chance, and the broker then gets counted for something it never actually exposed.</li>
+        <li><strong>"12 brokers reveal file names" &mdash; mostly false.</strong> This fired on the letters <strong>db</strong>:
+          <ul>
+            <li><code>.../wifi_signal_db/config</code> &mdash; here "db" means <strong>decibels</strong> (Wi-Fi signal strength), not a database.</li>
+            <li><code>mb/.../l2s74db3ct/...</code> &mdash; "db" is just sitting inside a random meter identifier.</li>
+            <li><code>.../backup_backup_manager_state</code> &mdash; this one is real: it's a Home Assistant backup topic. So the only genuine "files" hit is the backup; the rest are the letters "db" landing by accident.</li>
+          </ul>
+        </li>
+        <li><strong>"3 brokers reveal trackers, phones or vehicles" &mdash; false.</strong> This fired on the letters <strong>gps</strong>:
+          <ul>
+            <li><code>mb/.../o0fdgpsbzo</code> &mdash; "gps" is three letters inside a random meter identifier, not a location topic.</li>
+          </ul>
+        </li>
+        <li><strong>The ones that are genuinely right</strong> (so it's clear the view isn't all noise):
+          <ul>
+            <li><strong>Doors, gates and alarms (9):</strong> matched real words &mdash; <code>...hasspresence/config</code> (presence), <code>...motion_state</code> (motion), <code>door_sensor...</code> (door).</li>
+            <li><strong>Pumps, generators, meters (12):</strong> matched <strong>boiler</strong> in <code>...boiler_supply_temperature/state</code>, a real heating-system topic.</li>
+            <li><strong>Network names and addresses (16):</strong> matched <strong>wifi</strong> and <strong>/config</strong> in <code>wifi_signal_db/config</code> and <code>mqtt_test_uptime/config</code>, real device-configuration topics.</li>
+          </ul>
+        </li>
+        <li><strong>Why it happens:</strong> the locations rule looks for "gps" anywhere, and the files rule accepts "db" even with digits around it. Neither requires a word boundary, so random identifiers trip them.</li>
+        <li><strong>The fix:</strong> make those two rules match whole words only, then pull again. The doors, industrial, and network counts hold up; the "files" and "locations" counts drop to the handful of genuine matches.</li>
+      </ul>
+
+      <p><strong>After making the keyword change:</strong></p>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-14-adversary-view-after-fix.png" alt="Capstone Viewer adversary view after enforcing whole-word boundaries, reducing file matches from 12 to 1 and showing real position topics.">
+        <figcaption><span class="lab">Fig 14.</span> Adversary view after adding word boundaries: "files" drops from 12 to 1 genuine Home Assistant backup topic, and location matches show actual <code>positions</code> topics (unique IDs masked).</figcaption>
+      </figure>
+
+      <h2><span class="n">6</span>Digging into live Shodan results in Latvia</h2>
+
+      <p>We'll come back to the results from my Capstone Viewer OSINT app. After messing around in the command line, I found these results after running the following command (which lists the IP address, port, org, and location of MQTT brokers in Latvia):</p>
+
+      <pre>shodan search --fields ip_str,port,org,location.country_code '"MQTT Connection Code" country:LV'</pre>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-15-shodan-search-latvia.png" alt="Shodan CLI search output listing port 1883 MQTT brokers and organization names across Latvia with IP octets redacted.">
+        <figcaption><span class="lab">Fig 15.</span> Shodan search results for MQTT brokers in Latvia (IP addresses redacted).</figcaption>
+      </figure>
+
+      <p>As mentioned earlier, port 1883 is where MQTT sends its unencrypted traffic. All of these names seem pretty official, but there's one that does not. Sometimes adversarial thinking comes down to exactly that: which one of these things is not like the others?</p>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-16-shodan-core-network-line.png" alt="Highlighted Shodan search row showing port 1883 under the organization description Core network (routers, switches, management cards, servers).">
+        <figcaption><span class="lab">Fig 16.</span> One organization string standing out from the rest: "Core network (routers, switches, management cards, servers)."</figcaption>
+      </figure>
+
+      <p>Not very official compared to "Institute of Mathematics and Computer Science of University of Latvia", right? Something tells me their security isn't too official either. Let's pull it:</p>
+
+      <pre>shodan host 84.245.x.x</pre>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-17-shodan-host-84-245.png" alt="Shodan host output for 84.245.x.x in Riga showing 11 open ports including RPC 135, MQTT 1883, RDP 3389, VNC 5900, and WinRM 5985.">
+        <figcaption><span class="lab">Fig 17.</span> Passive <code>shodan host</code> lookup showing 11 open ports on a Windows host in Riga.</figcaption>
+      </figure>
+
+      <p>My Security+ training is raising some alarms at ports 135, 3389, and 5985, but let's stay on track with our MQTT port 1883 for right now. I pulled up the host raw data in <code>shodan.io</code> directly for ease of use:</p>
+
+      <pre>4 1883/tcp/MQTT: {
+_shodan: {…},
+asn: AS34001,
+data:
+"MQTT Connection Code: 0
+Topics:
+$SYS/mqttinfo
+$SYS/mqttinfo
+hceu/3/lobby/s/240943c9ff8f9266[redacted]",
+domains: [],
+hash: [redacted],
+hostnames: [],
+ip: [redacted],
+ip_str: "84.245.x.x",
+isp: SIA LIVAS NET,
+link: "Ethernet or modem",
+location: {…},
+mqtt: {…},
+opts: {},
+org: Core network (routers, switches, management cards, servers).,
+os: null,
+port: 1883,
+product: MQTT,
+tcp: {…},
+timestamp: "2026-12-06T03:02:45.277491",
+transport: "tcp"</pre>
+
+      <ul>
+        <li><strong>MQTT Connection Code: 0</strong>
+          <ul>
+            <li>An MQTT client sends a <code>CONNECT</code> packet, and the broker responds with <code>CONNACK</code> containing a status code called the Connect Return Code. A value of <code>0</code> means <strong>Connection Accepted</strong>, without using a password. Code <code>0</code> tells you an adversary can read retained and live traffic, and potentially publish messages too if no write ACLs are configured.</li>
+          </ul>
+        </li>
+        <li><strong>$SYS/mqttinfo</strong>
+          <ul>
+            <li>Mentioned earlier, <code>$SYS/</code> topics belong to the broker's internal system namespace. With a Connect Return Code of <code>0</code>, Shodan sends subscriptions for both <code>#</code> and <code>$SYS/#</code>.</li>
+            <li>A quick Google search of this phrase reveals that <code>mqttinfo</code> is a CLI diagnostic tool developed by <a href="https://github.com/teserakt-io/mqttinfo" target="_blank" rel="noopener">Teserakt on GitHub</a>.</li>
+            <li>A broker that lets an unauthenticated visitor leave a retained message inside its <code>$SYS</code> tree, along with the Windows-specific open ports seen earlier, indicates this is more than likely not a typical Linux Mosquitto box.</li>
+            <li>Allowing unauthenticated clients to publish retained messages inside the broker's <code>$SYS/</code> tree is a misconfiguration by Mosquitto standards, where this is blocked by default.</li>
+          </ul>
+        </li>
+        <li><strong>hceu/3/lobby/s/240943c9ff8f9266[redacted]</strong>
+          <ul>
+            <li>I Googled this too and what I found was pretty amusing.</li>
+            <li>"The listing goes to the same MQTT brokers as the invites (network.brokers_file), retained, to a topic of the host (hceu/3/lobby/s/)" &mdash; <a href="https://github.com/FulGerNet/halo-ce-android/blob/main/port/linux/README.md" target="_blank" rel="noopener">FulGerNet/halo-ce-android (<code>port/linux/README.md</code>)</a>.</li>
+            <li>This is not a hotel lobby; it's an online lobby for the video game <em>Halo: Combat Evolved</em>.</li>
+          </ul>
+        </li>
+      </ul>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-18-mqttinfo-github-sys.png" alt="GitHub code search inside teserakt-io/mqttinfo showing the $SYS publish test calling pubSysV4Q1.">
+        <figcaption><span class="lab">Fig 18.</span> Source code in <code>teserakt-io/mqttinfo</code> checking whether a broker permits publishing to <code>$SYS</code>.</figcaption>
+      </figure>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-19-mqttinfo-github-pubsys.png" alt="GitHub code view showing the raw byte definition of pubSysV4Q1 in pkg/mqttinfolib/mqttinfolib.go.">
+        <figcaption><span class="lab">Fig 19.</span> The raw packet bytes defined for <code>pubSysV4Q1</code> in <code>pkg/mqttinfolib/mqttinfolib.go</code>.</figcaption>
+      </figure>
+
+      <pre>pubSysV4Q1 = "\x33\x12\x00\x0d\x24\x53\x59\x53\x2f\x6d\x71\x74\x74\x69\x6e\x66\x6f\x00\x01\x41"</pre>
+
+      <ul>
+        <li><code>\x33</code> = PUBLISH + QoS 1 + Retain</li>
+        <li><code>\x24\x53...</code> = <code>$SYS/mqttinfo</code></li>
+        <li><code>\x41</code> = payload (<code>"A"</code>)</li>
+      </ul>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-20-pubsys-printf-decode.png" alt="Terminal printf decoding the pubSysV4Q1 hex bytes into the string $SYS/mqttinfoA.">
+        <figcaption><span class="lab">Fig 20.</span> Decoding the <code>pubSysV4Q1</code> bytes locally confirms it publishes a retained probe to <code>$SYS/mqttinfo</code>.</figcaption>
+      </figure>
+
+      <p>Despite its dramatic "core network" label, <code>84.245.x.x</code> is a misconfigured Windows host running an open, unencrypted, and anonymously writable MQTT broker (<code>MQTT Connection Code: 0</code>) that outside internet traffic is already piggybacking on, proven by a source-verified retained recon probe left by Teserakt's <code>mqttinfo</code> tool in <code>$SYS/mqttinfo</code> and a retained <em>Halo: Combat Evolved</em> matchmaking lobby.</p>
+
+      <p>Moral of the story? You never know what you're going to find on Shodan, at least not until you keep searching.</p>
+
+      <h2><span class="n">7</span>696 retained topics from a smart home in Riga</h2>
+
+      <p>Back to my Capstone Viewer app &mdash; let's grab one of the juicy ones.</p>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-21-capstone-smart-home-broker.png" alt="Capstone Viewer highlighting an open high-severity MQTT broker in Riga with 698 additional topics listed.">
+        <figcaption><span class="lab">Fig 21.</span> Selecting a high-exposure residential MQTT broker in Riga inside Capstone Viewer (IP redacted).</figcaption>
+      </figure>
+
+      <p>I typed the IP address into <code>shodan.io</code> as well:</p>
+
+      <figure>
+        <img src="../../assets/images/shodan-api-mqtt-brokers/mqtt-22-shodan-smart-home-banner.png" alt="Shodan host view for the Riga residential IP showing ports 80, 443, 1883, 21116, and 32400 with IP address and banner hashes redacted.">
+        <figcaption><span class="lab">Fig 22.</span> Shodan's passive host record for the Riga broker (IP address and banner hashes redacted).</figcaption>
+      </figure>
+
+      <p>Shodan's passive HTTP/HTTPS banners show port 80 redirecting to port 444 and port 443 returning an SSL <code>TLSV1_UNRECOGNIZED_NAME</code> error, typical of a reverse proxy expecting a specific hostname.</p>
+
+      <p>Well, we don't need to be Inspector Gadget to see this is a smart home setup:</p>
+
+      <pre>homeassistant/switch/0x3410f4xxxxxxxx/switch_child_lock/config
+homeassistant/switch/0x3410f4xxxxxxxx/switch_led_enable/config
+homeassistant/switch/0x3410f4xxxxxxxx/switch/config
+homeassistant/switch/0x3410f4xxxxxxxx/switch_child_lock/config
+homeassistant/switch/0x3410f4xxxxxxxx/switch_led_enable/config
+homeassistant/switch/0x3410f4xxxxxxxx/switch/config
+homeassistant/switch/0x3410f4xxxxxxxx/switch_child_lock/config
+homeassistant/switch/0x3410f4xxxxxxxx/switch_led_enable/config
+homeassistant/switch/0xa4c138xxxxxxxx/switch/config
+homeassistant/switch/0xa4c138xxxxxxxx/switch_child_lock/config
+homeassistant/switch/0x881a14xxxxxxxx/switch/config
+homeassistant/switch/0x881a14xxxxxxxx/switch_child_lock/config
+homeassistant/switch/0x881a14xxxxxxxx/switch_led_enable/config
+homeassistant/switch/0xa4c138xxxxxxxx/switch_do_not_disturb/config
+homeassistant/switch/0xa4c138xxxxxxxx/switch_do_not_disturb/config
+homeassistant/switch/0xa4c138xxxxxxxx/switch/config
+homeassistant/switch/0xa4c138xxxxxxxx/switch_child_lock/config
+homeassistant/switch/0x38398fxxxxxxxx/switch/config
+homeassistant/switch/0x38398fxxxxxxxx/switch_child_lock/config
+homeassistant/switch/0x38398fxxxxxxxx/switch_led_enable/config
+
+zigbee2mqtt/Hue Bērnistaba 3/availability
+zigbee2mqtt/Hue Bērnistaba stūra/availability
+zigbee2mqtt/Hue pults bērnistaba/availability
+zigbee2mqtt/Hue Bērnistaba 1/availability
+zigbee2mqtt/Hue Guļamistaba 2/availability
+zigbee2mqtt/Hue Bērnistaba 2/availability
+zigbee2mqtt/Hue Guļamistaba 1/availability
+zigbee2mqtt/Hue Guļamistaba spogulis/availability
+zigbee2mqtt/Hue Guļamistaba durvis/availability
+zigbee2mqtt/Hue pults guļamistaba/availability</pre>
+
+      <p>I used Gemini to translate the Latvian room names and speed up triage; the snippet above is only a sample:</p>
+
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Smart home MQTT topic exposure summary">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Intelligence Category</th>
+              <th scope="col">Example Topics in the Banner</th>
+              <th scope="col">What an Outsider Learns (Without Payloads)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Floor Plan &amp; Household</td>
+              <td><code>Hue Bērnistaba 1/2/3</code>, <code>Hue Guļamistaba durvis</code>, <code>Hue Viesistaba</code>, <code>tele/virtuve/LWT</code>, <code>Humidity-[Redacted]</code></td>
+              <td>The Latvian room names map the home: children's room (<code>Bērnistaba</code>), bedroom (<code>Guļamistaba</code>), living room (<code>Viesistaba</code>), kitchen (<code>Virtuve</code>), office, and bathroom (<code>Leak-Bath</code>). It also reveals children live there and leaks a household member's first name.</td>
+            </tr>
+            <tr>
+              <td>Physical Security &amp; Cameras</td>
+              <td><code>BlueIris/app</code>, <code>Door_Sensor</code>, <code>Motion</code>, <code>Aqara_Motion_1</code>, <code>Smoke_Detector</code></td>
+              <td>The home runs <strong>Blue Iris</strong> (CCTV/NVR surveillance software) bridged into MQTT, alongside door contact, occupancy, motion, and smoke/tamper sensors. Live subscription would expose exact occupancy schedules.</td>
+            </tr>
+            <tr>
+              <td>High-Risk Control Surface</td>
+              <td><code>.../permit_join/config</code>, <code>tele/server/LWT</code>, <code>tele/power_pc/LWT</code>, <code>3-way-valve-a/c</code>, <code>Aqua-400L-Heater</code></td>
+              <td>If anonymous publishing is permitted, an attacker could potentially toggle Zigbee pairing (<code>permit_join</code>), kill power to the home server or PC via Tasmota smart plugs, or tamper with heating valves and aquarium heaters.</td>
+            </tr>
+            <tr>
+              <td>Lifestyle &amp; Personal Exposure</td>
+              <td><code>zigbee2mqtt/Weed/availability</code>, <code>zigbee2mqtt/Weed-soil/availability</code>, <code>soil_moisture/config</code>, <code>200L-CO2</code>, <code>Aqua-400L</code></td>
+              <td>Shows three large aquariums (400L, 200L, 45L), a RoboRock vacuum, and a smart plant/soil setup literally labeled <code>Weed</code> tied directly to a residential IP in Riga, illustrating how casual naming creates real personal or legal risk.</td>
+            </tr>
+            <tr>
+              <td>Network &amp; Hardware Inventory</td>
+              <td><code>tasmota/discovery/BCDDC2XXXXXX/config</code>, <code>0x001788xxxxxxxx</code>, <code>awtrix_.../ip_address/stat_t</code></td>
+              <td>Exposes 24 Tasmota Wi-Fi MAC addresses, dozens of Zigbee IEEE addresses (Philips Hue, Aqara/Xiaomi, Tuya), and AWTRIX smart clocks broadcasting internal LAN IP addresses.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>This is the more interesting bit: Mosquitto 2.0+ disables remote anonymous access by default. Seeing <code>MQTT Connection Code: 0</code> on version 2.1.4 means this is not an abandoned legacy server; the owner actively configured <code>allow_anonymous true</code> and forwarded port 1883 to the public internet:</p>
+
+      <pre>mqtt: {
+    code: 0,
+    messages: [
+        0: {
+            payload: "mosquitto version 2.1.4",
+            topic: "$SYS/broker/version"
+        },</pre>
+
+      <p>In total, we're looking at <strong>696 retained topics</strong>, essentially mapping a family's entire house, down to the size of their aquariums.</p>
+
+      <blockquote>
+        <p><em>Note: All analysis of live internet-facing brokers was strictly passive using Shodan records. The last two octets of target IP addresses, Shodan integer IPs and hashes, unique hardware IDs, and personal names have been redacted to protect the affected hosts.</em></p>
+      </blockquote>
+
+      <p>What do <em>Halo: Combat Evolved</em> and 400-liter aquariums in Latvian smart homes have in common? The answer is MQTT.</p>
+
+    </article>
+  </div>
+  </main>
+
+  <footer>
+    <div class="grid">
+      <div class="rail"><span>about</span></div>
+      <div class="colophon">
+        <p class="fine">
+          <a href="https://github.com/purplepyram1d">github</a> &middot;
+          <a href="https://www.linkedin.com/in/johnnymeintel">linkedin</a><br>
+          <a href="../../index.html">&larr; contents</a>
+        </p>
+      </div>
+    </div>
+  </footer>
+</div>
+</body>
+</html>
